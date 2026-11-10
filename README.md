@@ -4,6 +4,10 @@ A full-stack platform to **discover, create, and grow communities**. Browse a di
 
 Built as a clean monorepo: a **Node + Express + SQLite** REST API and a **React (Vite)** single-page client, sharing a single `npm run dev` workflow.
 
+[![Community4You demo: explore, search, sign in, post, dashboard](docs/demo.gif)](docs/demo.mp4)
+
+▶ [Watch the full 20-second demo with sound](docs/demo.mp4)
+
 ---
 
 ## Features
