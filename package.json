@@ -1,21 +1,37 @@
 {
   "name": "community4you",
-  "version": "1.0.0",
-  "description": "Community4You — a full-stack platform to discover, create, and grow communities. Node + Express + SQLite API with a React (Vite) client.",
+  "version": "2.0.0",
   "private": true,
+  "type": "module",
+  "description": "Find your people in tech: communities with AI moderation, summaries, events and recommendations.",
+  "license": "MIT",
+  "engines": { "node": ">=22" },
   "scripts": {
-    "install:all": "npm install && npm install --prefix server && npm install --prefix client",
-    "dev": "concurrently -n server,client -c blue,magenta \"npm:dev:server\" \"npm:dev:client\"",
-    "dev:server": "npm run dev --prefix server",
-    "dev:client": "npm run dev --prefix client",
-    "seed": "npm run seed --prefix server",
-    "build": "npm run build --prefix client",
-    "start": "npm run start --prefix server"
+    "dev": "concurrently -k -n api,web -c cyan,magenta \"node --watch-path=server server/dev.js\" \"vite\"",
+    "dev:api": "node server/dev.js",
+    "build": "vite build",
+    "preview": "vite preview",
+    "test": "node --test server/test/*.test.js",
+    "test:e2e": "playwright test",
+    "fake-ai": "node server/dev/fake-ai.mjs --fixtures server/dev/fixtures.mjs"
+  },
+  "dependencies": {
+    "bcryptjs": "^3.0.3",
+    "cookie-parser": "^1.4.7",
+    "express": "^5.3.0",
+    "mongoose": "^9.12.1",
+    "serverless-http": "^4.0.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
-    "concurrently": "^9.1.0"
-  },
-  "engines": {
-    "node": ">=18"
+    "@playwright/test": "^1.65.0",
+    "@vitejs/plugin-react": "^6.3.0",
+    "concurrently": "^10.0.7",
+    "mongodb-memory-server": "^11.3.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-router-dom": "^7.18.5",
+    "supertest": "^7.3.2",
+    "vite": "^8.3.8"
   }
 }

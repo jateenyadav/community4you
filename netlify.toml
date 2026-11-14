@@ -1,23 +1,39 @@
-# Netlify build config for the React (Vite) client living in /client.
-#
-# This is a FRONTEND-ONLY demo: there is no separate backend to deploy.
-# When VITE_API_URL is not set, the client uses an in-browser mock backend
-# (localStorage-backed) so the whole app works on Netlify with zero infra.
-# Sample data is seeded automatically and resets on a hard refresh.
-#
-# To point the client at a real backend later, set VITE_API_URL in the
-# Netlify UI (Site settings -> Environment variables) and redeploy.
+# Web app (client/) + the whole Express API as one Netlify Function (netlify/functions/api.mjs).
+# Without MONGODB_URI the API answers /api/health with db:false and the web app runs on its
+# in-browser sample data, so the site never looks broken while the database is not set up.
 
 [build]
-  base = "client"
-  command = "npm install && npm run build"
-  # publish is resolved RELATIVE to base, so with base="client" this must be
-  # "dist" (i.e. client/dist), not "client/dist" which would resolve to
-  # client/client/dist and fail the deploy.
-  publish = "dist"
+  command = "npm run build"
+  publish = "client/dist"
 
-# SPA fallback: send every unmatched path to index.html so React Router works.
+[build.environment]
+  NODE_VERSION = "22"
+
+[functions]
+  directory = "netlify/functions"
+  node_bundler = "esbuild"
+  external_node_modules = ["mongoose", "bcryptjs"]
+
+[[redirects]]
+  from = "/api/*"
+  to = "/.netlify/functions/api/:splat"
+  status = 200
+  force = true
+
 [[redirects]]
   from = "/*"
   to = "/index.html"
   status = 200
+
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "strict-origin-when-cross-origin"
+    X-Frame-Options = "DENY"
+    Permissions-Policy = "geolocation=(), camera=(), microphone=()"
+
+[[headers]]
+  for = "/assets/*"
+  [headers.values]
+    Cache-Control = "public, max-age=31536000, immutable"
