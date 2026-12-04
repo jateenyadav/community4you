@@ -29,10 +29,10 @@ export function ToastProvider({ children }) {
   return (
     <ToastContext.Provider value={toast}>
       {children}
-      <div className="toast-wrap">
+      <div className="toast-wrap" aria-live="polite">
         {toasts.map((t) => (
           <div key={t.id} className={`toast ${t.type}`} onClick={() => dismiss(t.id)}>
-            <span className="ic">{t.type === "error" ? "✕" : "✓"}</span>
+            <span className="ic" aria-hidden="true">{t.type === "error" ? "!" : "✓"}</span>
             <span>{t.message}</span>
           </div>
         ))}

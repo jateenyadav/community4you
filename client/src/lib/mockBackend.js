@@ -1,504 +1,523 @@
-// In-browser mock backend for the Community4You demo.
+// Offline demo: the same API as server/routes/*, answered from this browser's localStorage.
+// Used only when /api/health says there is no database (or there is no API at all), so the site
+// keeps working before MongoDB is connected. The app shows a "Sample data: offline demo" banner.
 //
-// When the app is deployed somewhere static (e.g. Netlify) with no real API,
-// this module emulates the entire Express/SQLite backend against localStorage.
-// It exposes a single `mockRequest(path, options)` that mirrors the server's
-// REST routes and response envelopes, so the frontend code is unchanged.
-//
-// "Tokens" here are just the user id as a string — there's no security to
-// model in a public demo, only realistic behaviour.
+// This is a stand-in, not security: passwords here live only in the visitor's own browser.
+// AI features answer "AI switches on soon"; moderation uses the same rules as the API's fallback.
 
-const STORE_KEY = "c4y_mock_db_v1";
+import { ApiError } from "./errors.js";
+import { ruleScores } from "../../../shared/moderation-rules.js";
+import {
+  H, D, SAMPLE_USERS, SAMPLE_COMMUNITIES, SAMPLE_POSTS, SAMPLE_EVENTS,
+  DEMO_COMMUNITY, DEMO_JOINS, DEMO_INTERESTS, DEMO_POSTS, DEMO_MEMBERS, DEMO_EVENT, DEMO_NOTIFICATIONS,
+} from "../../../shared/sample-data.js";
 
-const avatar = (name) =>
-  `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(name)}`;
+const STORE_KEY = "c4y_mock_db_v2";
+const SESSION_KEY = "c4y_mock_session";
+const RESEED_AFTER = 3 * D; // keep event dates in the future
+const HOLD_AT = 0.7;
+const CATEGORIES = ["General", "Women in Tech", "Open Source", "Career", "Content", "Frontend", "Backend", "Data Science", "DevOps", "AI", "Design"];
+const AI_OFF = () => new ApiError(503, "AI switches on soon. Everything else works now.", "ai_off");
 
-const nowIso = () => new Date().toISOString();
+const iso = (ms) => new Date(ms).toISOString();
+const slugify = (name) => name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60) || "community";
 
-function slugify(name) {
-  return (
-    name
-      .toLowerCase()
-      .trim()
-      .replace(/[^a-z0-9]+/g, "-")
-      .replace(/^-+|-+$/g, "") || "community"
-  );
-}
-
-// --- Seed data -------------------------------------------------------------
+/* ---------------- seed ---------------- */
 
 function seedDb() {
-  const users = [
-    { id: 1, name: "Aria Mehta", email: "aria@community4you.dev", password: "password123", bio: "Frontend engineer & community organizer.", avatar: avatar("Aria Mehta") },
-    { id: 2, name: "Leo Park", email: "leo@community4you.dev", password: "password123", bio: "Backend dev who loves clean APIs.", avatar: avatar("Leo Park") },
-    { id: 3, name: "Sana Iqbal", email: "sana@community4you.dev", password: "password123", bio: "PyLadies lead, data science mentor.", avatar: avatar("Sana Iqbal") },
-    { id: 4, name: "Demo User", email: "demo@community4you.dev", password: "demo1234", bio: "Just exploring great communities.", avatar: avatar("Demo User") },
-  ];
+  const now = Date.now();
+  let n = 0;
+  const id = (p) => `${p}${++n}`;
+  const db = { seededAt: now, users: [], profiles: {}, communities: [], memberships: [], posts: [], comments: [], events: [], notifications: [] };
+  const ids = {};
+  for (const u of SAMPLE_USERS) {
+    ids[u.key] = id("u");
+    db.users.push({ id: ids[u.key], name: u.name, email: `${u.key}@sample.community4you.invalid`, password: null });
+    db.profiles[ids[u.key]] = { bio: u.bio, interests: [] };
+  }
+  db.users.push({ id: "demo", name: "Demo visitor", email: null, password: null, demo: true });
+  db.profiles.demo = { bio: "Trying Community4You.", interests: DEMO_INTERESTS };
+  ids.me = "demo";
 
-  const communitiesSeed = [
-    { ownerId: 1, name: "CODESS Cafe", tagline: "A cozy space for women in tech", category: "Women in Tech", description: "CODESS Cafe is a welcoming community for women and non-binary folks in software. We host mock interviews, resume reviews, and weekly coffee chats.", cover: "https://images.pexels.com/photos/3184292/pexels-photo-3184292.jpeg?auto=compress&cs=tinysrgb&w=1200", link: "https://codess.cafe/" },
-    { ownerId: 2, name: "Learn For Cause", tagline: "Code for impact, not just resumes", category: "Open Source", description: "We build open-source projects that help NGOs and small nonprofits. Beginner-friendly, mentor-supported, and shipping real software.", cover: "https://images.pexels.com/photos/1181675/pexels-photo-1181675.jpeg?auto=compress&cs=tinysrgb&w=1200", link: "https://in.linkedin.com/company/learn-for-cause-lfc" },
-    { ownerId: 3, name: "PyLadies Global", tagline: "Empowering women through Python", category: "Women in Tech", description: "An international mentorship network for women using Python — data science, web dev, automation and more. All skill levels welcome.", cover: "https://images.pexels.com/photos/9553909/pexels-photo-9553909.jpeg?auto=compress&cs=tinysrgb&w=1200", link: "https://pyladies.com/" },
-    { ownerId: 1, name: "Dev Career Collective", tagline: "Level up from junior to senior", category: "Career", description: "Salary negotiation playbooks, system design study groups, and honest career advice from engineers who've been there.", cover: "https://images.pexels.com/photos/3153201/pexels-photo-3153201.jpeg?auto=compress&cs=tinysrgb&w=1200", link: "" },
-    { ownerId: 2, name: "Hashnode Writers", tagline: "Home for tech writers and leaders", category: "Content", description: "A guild of developers who write. Share drafts, get feedback, and grow your technical blog with a supportive crowd.", cover: "https://images.pexels.com/photos/261662/pexels-photo-261662.jpeg?auto=compress&cs=tinysrgb&w=1200", link: "https://hashnode.com/" },
-    { ownerId: 3, name: "Open Source Saturdays", tagline: "Ship your first PR with us", category: "Open Source", description: "Every Saturday we pair up to find good-first-issues and land contributions together. Bring your laptop and your curiosity.", cover: "https://images.pexels.com/photos/270348/pexels-photo-270348.jpeg?auto=compress&cs=tinysrgb&w=1200", link: "" },
-  ];
-
-  const communities = communitiesSeed.map((c, i) => ({
-    id: i + 1,
-    name: c.name,
-    slug: slugify(c.name),
-    tagline: c.tagline,
-    description: c.description,
-    category: c.category,
-    cover: c.cover,
-    link: c.link,
-    owner_id: c.ownerId,
-    created_at: nowIso(),
-  }));
-
-  // owner is admin member of own community
-  const memberships = communities.map((c) => ({ user_id: c.owner_id, community_id: c.id, role: "admin", created_at: nowIso() }));
-  const addMember = (userId, communityId) => {
-    if (!memberships.some((m) => m.user_id === userId && m.community_id === communityId)) {
-      memberships.push({ user_id: userId, community_id: communityId, role: "member", created_at: nowIso() });
+  const communities = SAMPLE_COMMUNITIES.map((c, i) => {
+    const row = { id: id("c"), slug: slugify(c.name), name: c.name, tagline: c.tagline, description: c.description, category: c.category, tags: c.tags, cover: c.cover, link: c.link, ownerId: ids[c.owner], sandboxOf: null, createdAt: iso(now - (20 - i) * D) };
+    db.communities.push(row);
+    return row;
+  });
+  const keys = SAMPLE_USERS.map((u) => u.key);
+  communities.forEach((c, i) => {
+    for (const key of keys) {
+      const role = ids[key] === c.ownerId ? "owner" : (i + key.length) % 3 === 0 ? "mod" : "member";
+      if (role === "owner" || role === "mod" || (i + key.length) % 2 === 0) db.memberships.push({ communityId: c.id, userId: ids[key], role, createdAt: c.createdAt });
     }
-  };
-  addMember(4, 1); addMember(4, 3); addMember(2, 1); addMember(3, 1);
-  addMember(1, 3); addMember(1, 2); addMember(4, 5); addMember(2, 3);
+  });
+  SAMPLE_POSTS.forEach(([ci, author, title, body, replies, likes], k) => {
+    const p = { id: id("p"), communityId: communities[ci].id, authorId: ids[author], title, body, status: "published", moderation: { spam: 0.02, toxicity: 0.01, reason: "looks fine", by: "rules" }, reports: [], likes: keys.slice(0, likes).map((x) => ids[x]), createdAt: iso(now - (k + 1) * 7 * H), editedAt: null };
+    db.posts.push(p);
+    replies.forEach(([who, text], j) => db.comments.push({ id: id("m"), postId: p.id, communityId: p.communityId, authorId: ids[who], body: text, status: "published", reports: [], createdAt: iso(now - (k + 1) * 7 * H + (j + 1) * 40 * 60000) }));
+  });
+  SAMPLE_EVENTS.forEach(([ci, title, description, inMs, location, capacity]) => {
+    db.events.push({ id: id("e"), communityId: communities[ci].id, title, description, startsAt: iso(now + inMs), location, capacity, rsvps: [ids.aria, ids.leo] });
+  });
 
-  const posts = [
-    { id: 1, community_id: 1, author_id: 1, title: "Welcome to CODESS Cafe ☕", body: "Introduce yourself below! What are you working on this week?", created_at: nowIso() },
-    { id: 2, community_id: 1, author_id: 3, title: "Mock interview slots open", body: "I have 3 mock interview slots this Friday. Drop a comment to grab one.", created_at: nowIso() },
-    { id: 3, community_id: 3, author_id: 3, title: "Intro to pandas workshop", body: "Saturday 5pm UTC. We'll cover dataframes, filtering, and groupby with real datasets.", created_at: nowIso() },
-    { id: 4, community_id: 2, author_id: 2, title: "New NGO project: food bank tracker", body: "Looking for 2 React devs and 1 backend dev. Comment if interested!", created_at: nowIso() },
-  ];
-
-  const post_likes = [
-    { post_id: 1, user_id: 4 }, { post_id: 1, user_id: 2 }, { post_id: 1, user_id: 3 },
-    { post_id: 2, user_id: 4 }, { post_id: 2, user_id: 1 },
-    { post_id: 3, user_id: 1 }, { post_id: 3, user_id: 2 }, { post_id: 3, user_id: 4 },
-    { post_id: 4, user_id: 1 },
-  ];
-
-  const comments = [
-    { id: 1, post_id: 1, author_id: 4, body: "Hi everyone! Frontend dev learning TypeScript this week. 👋", created_at: nowIso() },
-    { id: 2, post_id: 1, author_id: 2, body: "Welcome! Ping me if you want to pair on anything.", created_at: nowIso() },
-    { id: 3, post_id: 2, author_id: 4, body: "I'd love a slot — Friday 3pm works for me!", created_at: nowIso() },
-    { id: 4, post_id: 4, author_id: 1, body: "Count me in for the React work.", created_at: nowIso() },
-  ];
-
-  return {
-    users,
-    communities,
-    memberships,
-    posts,
-    post_likes,
-    comments,
-    seq: { users: 4, communities: 6, posts: 4, comments: 4 },
-  };
+  // The demo visitor's private community, with a moderation queue that already has items.
+  const own = { id: id("c"), slug: "weekend-builders-demo", ...DEMO_COMMUNITY, link: "", ownerId: "demo", sandboxOf: "demo", createdAt: iso(now - 3 * D) };
+  db.communities.push(own);
+  db.memberships.push({ communityId: own.id, userId: "demo", role: "owner", createdAt: own.createdAt });
+  DEMO_MEMBERS.forEach(([key, role]) => db.memberships.push({ communityId: own.id, userId: ids[key], role, createdAt: own.createdAt }));
+  for (const p of DEMO_POSTS) {
+    const post = { id: id("p"), communityId: own.id, authorId: ids[p.author], title: p.title, body: p.body, status: p.status ?? "published", moderation: p.moderation, reports: [], likes: p.likes.map((k) => ids[k]), createdAt: iso(now - p.ago), editedAt: null };
+    db.posts.push(post);
+    for (const c of p.comments) db.comments.push({ id: id("m"), postId: post.id, communityId: own.id, authorId: ids[c.author], body: c.body, status: c.status ?? "published", moderation: c.moderation, reports: (c.reports || []).map((r) => ({ userId: ids[r.by], reason: r.reason })), createdAt: iso(now - c.ago) });
+  }
+  for (const slug of DEMO_JOINS) {
+    const c = db.communities.find((x) => x.slug === slug);
+    if (c) db.memberships.push({ communityId: c.id, userId: "demo", role: "member", createdAt: iso(now - D) });
+  }
+  const firstJoined = db.communities.find((x) => x.slug === DEMO_JOINS[0]);
+  db.events.find((e) => e.communityId === firstJoined?.id)?.rsvps.push("demo");
+  db.events.push({ id: id("e"), communityId: own.id, title: DEMO_EVENT.title, description: DEMO_EVENT.description, startsAt: iso(now + DEMO_EVENT.in), location: DEMO_EVENT.location, capacity: 0, rsvps: DEMO_EVENT.rsvps.map((k) => ids[k]) });
+  DEMO_NOTIFICATIONS.forEach((x) => db.notifications.push({ id: id("n"), userId: "demo", type: x.type, text: x.text, link: x.link.replace("{own}", own.slug), read: Boolean(x.read), createdAt: iso(now - x.ago) }));
+  db.seq = n;
+  return db;
 }
 
-// --- Persistence -----------------------------------------------------------
+/* ---------------- storage ---------------- */
 
+function store() {
+  try { return window.localStorage; } catch { return null; }
+}
 function loadDb() {
   try {
-    const raw = localStorage.getItem(STORE_KEY);
-    if (raw) return JSON.parse(raw);
-  } catch {
-    /* corrupt store — reseed */
-  }
-  const fresh = seedDb();
-  saveDb(fresh);
-  return fresh;
+    const raw = store()?.getItem(STORE_KEY);
+    if (raw) {
+      const db = JSON.parse(raw);
+      if (db.seededAt > Date.now() - RESEED_AFTER) return db;
+    }
+  } catch { /* corrupt or blocked: start again */ }
+  return seedDb();
 }
-
 function saveDb(db) {
-  localStorage.setItem(STORE_KEY, JSON.stringify(db));
+  try { store()?.setItem(STORE_KEY, JSON.stringify(db)); } catch { /* storage full or blocked: changes last until reload */ }
 }
-
-export function resetMockDb() {
-  const fresh = seedDb();
-  saveDb(fresh);
-  return fresh;
-}
-
-// --- Helpers that mirror the server's computed shapes ----------------------
-
-class HttpError extends Error {
-  constructor(status, message) {
-    super(message);
-    this.status = status;
-  }
-}
-
-const publicUser = (u) => {
-  if (!u) return null;
-  const { password, ...rest } = u;
-  return rest;
+const session = {
+  get: () => { try { return store()?.getItem(SESSION_KEY) || null; } catch { return null; } },
+  set: (v) => { try { v ? store()?.setItem(SESSION_KEY, v) : store()?.removeItem(SESSION_KEY); } catch { /* ignore */ } },
 };
 
-function uniqueSlug(db, name) {
-  let base = slugify(name);
-  let slug = base;
-  let n = 1;
-  while (db.communities.some((c) => c.slug === slug)) slug = `${base}-${n++}`;
-  return slug;
-}
+/* ---------------- shapes (same as server/routes/helpers.js) ---------------- */
 
-function shapeCommunity(db, c) {
-  const owner = db.users.find((u) => u.id === c.owner_id);
+const nameOf = (db, id) => db.users.find((u) => u.id === id)?.name || "Former member";
+const roleOf = (db, communityId, userId) => (userId ? db.memberships.find((m) => m.communityId === communityId && m.userId === userId)?.role ?? null : null);
+const isMod = (r) => r === "owner" || r === "mod";
+const visible = (c, me) => c && (!c.sandboxOf || c.sandboxOf === me);
+const publicUser = (u) => ({ id: u.id, name: u.name, email: u.demo ? null : u.email, demo: Boolean(u.demo) });
+
+function communityView(db, c, extra = {}) {
   return {
-    ...c,
-    owner_name: owner ? owner.name : "Unknown",
-    member_count: db.memberships.filter((m) => m.community_id === c.id).length,
-    post_count: db.posts.filter((p) => p.community_id === c.id).length,
+    id: c.id, slug: c.slug, name: c.name, tagline: c.tagline, description: c.description, category: c.category, tags: c.tags || [],
+    cover: c.cover, link: c.link, ownerId: c.ownerId, demo: Boolean(c.sandboxOf), createdAt: c.createdAt,
+    memberCount: db.memberships.filter((m) => m.communityId === c.id).length,
+    postCount: db.posts.filter((p) => p.communityId === c.id && p.status === "published").length,
+    ...extra,
   };
 }
-
-function shapePost(db, p, viewerId = 0) {
-  const author = db.users.find((u) => u.id === p.author_id);
+const modView = (m) => (m ? { spam: m.spam, toxicity: m.toxicity, reason: m.reason, by: m.by } : null);
+function postView(db, p, me, role) {
+  const mine = p.authorId === me;
   return {
-    ...p,
-    author_name: author ? author.name : "Unknown",
-    author_avatar: author ? author.avatar : avatar("User"),
-    like_count: db.post_likes.filter((l) => l.post_id === p.id).length,
-    comment_count: db.comments.filter((cm) => cm.post_id === p.id).length,
-    liked: db.post_likes.some((l) => l.post_id === p.id && l.user_id === Number(viewerId)),
+    id: p.id, communityId: p.communityId, authorId: p.authorId, authorName: nameOf(db, p.authorId), title: p.title, body: p.body, status: p.status,
+    likeCount: p.likes.length, commentCount: db.comments.filter((c) => c.postId === p.id && c.status === "published").length,
+    liked: Boolean(me && p.likes.includes(me)), mine, createdAt: p.createdAt, editedAt: p.editedAt, reports: p.reports.length,
+    moderation: mine || isMod(role) ? modView(p.moderation) : null,
   };
 }
-
-function shapeComment(db, c) {
-  const author = db.users.find((u) => u.id === c.author_id);
-  return {
-    ...c,
-    author_name: author ? author.name : "Unknown",
-    author_avatar: author ? author.avatar : avatar("User"),
-  };
+function commentView(db, c, me, role) {
+  const mine = c.authorId === me;
+  return { id: c.id, postId: c.postId, authorId: c.authorId, authorName: nameOf(db, c.authorId), body: c.body, status: c.status, mine, createdAt: c.createdAt, reports: c.reports.length, moderation: mine || isMod(role) ? modView(c.moderation) : null };
+}
+function eventView(e, me) {
+  const going = e.rsvps.length;
+  return { id: e.id, communityId: e.communityId, title: e.title, description: e.description, startsAt: e.startsAt, location: e.location, capacity: e.capacity, going, iAmGoing: Boolean(me && e.rsvps.includes(me)), spotsLeft: e.capacity ? Math.max(0, e.capacity - going) : null };
 }
 
-function isMember(db, userId, communityId) {
-  return db.memberships.some((m) => m.user_id === userId && m.community_id === communityId);
+/* ---------------- helpers ---------------- */
+
+const need = (cond, status, message) => { if (!cond) throw new ApiError(status, message); };
+const text = (v, min, max, label) => {
+  const s = String(v ?? "").trim();
+  need(s.length >= min, 400, min > 1 ? `${label} needs at least ${min} characters.` : "Write something first.");
+  return s.slice(0, max);
+};
+const nextId = (db, p) => `${p}${++db.seq}`;
+function notify(db, userIds, { type, text: t, link }) {
+  for (const userId of new Set(userIds.filter(Boolean))) db.notifications.push({ id: nextId(db, "n"), userId, type, text: t, link, read: false, createdAt: iso(Date.now()) });
+}
+const modsOf = (db, cid) => db.memberships.filter((m) => m.communityId === cid && isMod(m.role)).map((m) => m.userId);
+const words = (s) => String(s).toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 1);
+function matches(q, ...fields) {
+  const hay = fields.join(" ").toLowerCase();
+  const terms = words(q);
+  return terms.some((w) => hay.includes(w));
 }
 
-function members(db, communityId) {
-  return db.memberships
-    .filter((m) => m.community_id === communityId)
-    .map((m) => {
-      const u = db.users.find((x) => x.id === m.user_id);
-      return { id: u?.id, name: u?.name, avatar: u?.avatar, role: m.role, created_at: m.created_at };
-    });
-}
+/* ---------------- router ---------------- */
 
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
-// Parses "Bearer <id>" into a user record (tokens are just the user id).
-function authUser(db, headers) {
-  const raw = headers?.Authorization || headers?.authorization || "";
-  const token = raw.replace(/^Bearer\s+/i, "").trim();
-  if (!token) return null;
-  return db.users.find((u) => String(u.id) === token) || null;
-}
-
-function requireUser(db, headers) {
-  const u = authUser(db, headers);
-  if (!u) throw new HttpError(401, "Authentication required");
-  return u;
-}
-
-// --- The router: maps (method, path) -> response ---------------------------
-
-export async function mockRequest(path, { method = "GET", body, headers = {} } = {}) {
+export async function mockRequest(path, { method = "GET", body } = {}) {
   const db = loadDb();
-  const [rawPath, query = ""] = path.split("?");
-  const segs = rawPath.split("/").filter(Boolean); // strips leading "/"
+  const [raw, query = ""] = path.split("?");
+  const seg = raw.split("/").filter(Boolean);
   const q = Object.fromEntries(new URLSearchParams(query));
-  // simulate a little latency so loading states are visible
-  await new Promise((r) => setTimeout(r, 120));
-
-  const result = route(db, method, segs, body, headers, q);
+  await new Promise((r) => setTimeout(r, 90)); // loading states stay visible
+  const me = session.get() && db.users.some((u) => u.id === session.get()) ? session.get() : null;
+  const result = route(db, method, seg, body || {}, q, me);
   saveDb(db);
-  return result;
+  return structuredClone(result);
 }
 
-function route(db, method, segs, body, headers, q) {
-  // ---- /auth ----
-  if (segs[0] === "auth") {
-    if (segs[1] === "register" && method === "POST") {
-      const { name, email, password } = body || {};
-      if (!name || !email || !password) throw new HttpError(400, "Name, email and password are required");
-      if (!EMAIL_RE.test(email)) throw new HttpError(400, "Please provide a valid email address");
-      if (password.length < 6) throw new HttpError(400, "Password must be at least 6 characters");
-      if (db.users.some((u) => u.email === email.toLowerCase()))
-        throw new HttpError(409, "An account with this email already exists");
-      const user = {
-        id: ++db.seq.users,
-        name: name.trim(),
-        email: email.toLowerCase(),
-        password,
-        bio: "",
-        avatar: avatar(name),
-      };
-      db.users.push(user);
-      return { user: publicUser(user), token: String(user.id) };
-    }
-    if (segs[1] === "login" && method === "POST") {
-      const { email, password } = body || {};
-      if (!email || !password) throw new HttpError(400, "Email and password are required");
-      const u = db.users.find((x) => x.email === (email || "").toLowerCase());
-      if (!u || u.password !== password) throw new HttpError(401, "Invalid email or password");
-      return { user: publicUser(u), token: String(u.id) };
-    }
-    if (segs[1] === "me" && method === "GET") {
-      return { user: publicUser(requireUser(db, headers)) };
-    }
-    if (segs[1] === "me" && method === "PATCH") {
-      const u = requireUser(db, headers);
-      const { name, bio, avatar: av } = body || {};
-      if (name != null) u.name = name;
-      if (bio != null) u.bio = bio;
-      if (av != null) u.avatar = av;
+function requireMe(me) {
+  need(me, 401, "Please sign in to continue.");
+  return me;
+}
+
+function route(db, method, seg, body, q, me) {
+  const [a, b, c, d] = seg;
+  const user = me ? db.users.find((u) => u.id === me) : null;
+
+  /* auth */
+  if (a === "auth") {
+    if (b === "me" && method === "GET") return { user: user ? publicUser(user) : null };
+    if (b === "demo" && method === "POST") { session.set("demo"); return { user: publicUser(db.users.find((u) => u.id === "demo")) }; }
+    if (b === "logout") { session.set(null); return { ok: true }; }
+    if (b === "register") {
+      const name = text(body.name, 1, 80, "Name");
+      const email = String(body.email || "").trim().toLowerCase();
+      need(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email), 400, "email: Invalid email address");
+      need(String(body.password || "").length >= 8, 400, "password: Too small: expected string to have >=8 characters");
+      need(!db.users.some((u) => u.email === email), 409, "This email already has an account. Please sign in.");
+      const u = { id: nextId(db, "u"), name, email, password: body.password };
+      db.users.push(u);
+      db.profiles[u.id] = { bio: "", interests: [] };
+      session.set(u.id);
       return { user: publicUser(u) };
     }
+    if (b === "login") {
+      const u = db.users.find((x) => x.email === String(body.email || "").trim().toLowerCase());
+      need(u?.password && u.password === body.password, 401, "Incorrect email or password.");
+      session.set(u.id);
+      return { user: publicUser(u) };
+    }
+    if (b === "account" && method === "DELETE") {
+      requireMe(me);
+      need(user.demo || user.password === body.password, 403, "That password is not correct.");
+      db.users = db.users.filter((u) => u.id !== me);
+      db.memberships = db.memberships.filter((m) => m.userId !== me);
+      db.posts = db.posts.filter((p) => p.authorId !== me);
+      db.comments = db.comments.filter((x) => x.authorId !== me);
+      session.set(null);
+      return { ok: true };
+    }
   }
 
-  // ---- /me ----
-  if (segs[0] === "me" && segs[1] === "communities" && method === "GET") {
-    const u = requireUser(db, headers);
-    const owned = db.communities
-      .filter((c) => c.owner_id === u.id)
-      .map((c) => shapeCommunity(db, c));
-    const joinedIds = db.memberships.filter((m) => m.user_id === u.id).map((m) => m.community_id);
-    const joined = db.communities
-      .filter((c) => joinedIds.includes(c.id))
-      .map((c) => shapeCommunity(db, c));
-    return { owned, joined };
+  /* communities collection */
+  if (a === "communities" && !b) {
+    if (method === "GET") {
+      let list = db.communities.filter((x) => visible(x, me));
+      if (q.category && q.category !== "All") list = list.filter((x) => x.category === q.category);
+      if (q.q && q.q.trim().length >= 2) list = list.filter((x) => matches(q.q, x.name, x.tagline, x.description, x.tags.join(" ")) || x.name.toLowerCase().includes(q.q.trim().toLowerCase()));
+      let views = list.map((x) => communityView(db, x));
+      views.sort((x, y) => (q.sort === "popular" ? y.memberCount - x.memberCount : 0) || new Date(y.createdAt) - new Date(x.createdAt));
+      return { communities: views };
+    }
+    if (method === "POST") {
+      requireMe(me);
+      const name = text(body.name, 3, 80, "Name");
+      let slug = slugify(name);
+      if (db.communities.some((x) => x.slug === slug)) slug = `${slug}-${Math.random().toString(16).slice(2, 8)}`;
+      const row = { id: nextId(db, "c"), slug, name, tagline: body.tagline || "", description: body.description || "", category: CATEGORIES.includes(body.category) ? body.category : "General", tags: (body.tags || []).slice(0, 8), cover: body.cover || "", link: body.link || "", ownerId: me, sandboxOf: user.demo ? me : null, createdAt: iso(Date.now()) };
+      db.communities.push(row);
+      db.memberships.push({ communityId: row.id, userId: me, role: "owner", createdAt: row.createdAt });
+      return { community: communityView(db, row, { myRole: "owner" }) };
+    }
+  }
+  if (a === "communities" && b === "categories") {
+    const counts = {};
+    db.communities.filter((x) => !x.sandboxOf).forEach((x) => { counts[x.category] = (counts[x.category] || 0) + 1; });
+    return { categories: Object.entries(counts).map(([category, count]) => ({ category, count })).sort((x, y) => y.count - x.count || x.category.localeCompare(y.category)), all: CATEGORIES };
+  }
+  if (a === "communities" && b === "stats") {
+    const pub = db.communities.filter((x) => !x.sandboxOf).map((x) => communityView(db, x));
+    return { stats: { communities: pub.length, members: pub.reduce((s, x) => s + x.memberCount, 0), posts: pub.reduce((s, x) => s + x.postCount, 0), events: db.events.filter((e) => new Date(e.startsAt) > new Date()).length } };
+  }
+  if (a === "communities" && b === "trending") {
+    const list = db.communities.filter((x) => !x.sandboxOf).map((x) => communityView(db, x)).sort((x, y) => y.postCount - x.postCount || y.memberCount - x.memberCount);
+    return { communities: list.slice(0, 5) };
   }
 
-  // ---- /communities ----
-  if (segs[0] === "communities") {
-    // collection-level routes
-    if (segs.length === 1 && method === "GET") {
-      let list = db.communities.map((c) => shapeCommunity(db, c));
-      if (q.search) {
-        const s = q.search.toLowerCase();
-        list = list.filter(
-          (c) =>
-            c.name.toLowerCase().includes(s) ||
-            (c.tagline || "").toLowerCase().includes(s) ||
-            (c.description || "").toLowerCase().includes(s)
-        );
-      }
-      if (q.category && q.category !== "All") list = list.filter((c) => c.category === q.category);
-      list.sort((a, b) =>
-        q.sort === "popular" ? b.member_count - a.member_count : b.id - a.id
-      );
-      return { communities: list };
-    }
-    if (segs.length === 1 && method === "POST") {
-      const u = requireUser(db, headers);
-      const { name, tagline, description, category, cover, link } = body || {};
-      if (!name || !name.trim()) throw new HttpError(400, "Community name is required");
-      const c = {
-        id: ++db.seq.communities,
-        name: name.trim(),
-        slug: uniqueSlug(db, name.trim()),
-        tagline: tagline ?? "",
-        description: description ?? "",
-        category: category ?? "General",
-        cover: cover ?? null,
-        link: link ?? "",
-        owner_id: u.id,
-        created_at: nowIso(),
-      };
-      db.communities.push(c);
-      db.memberships.push({ user_id: u.id, community_id: c.id, role: "admin", created_at: nowIso() });
-      return { community: shapeCommunity(db, c) };
-    }
-    if (segs[1] === "categories" && method === "GET") {
-      const counts = {};
-      db.communities.forEach((c) => {
-        counts[c.category] = (counts[c.category] || 0) + 1;
-      });
-      const categories = Object.entries(counts)
-        .map(([category, count]) => ({ category, count }))
-        .sort((a, b) => b.count - a.count);
-      return { categories };
-    }
-    if (segs[1] === "stats" && method === "GET") {
+  /* one community */
+  if (a === "communities" && b) {
+    const com = db.communities.find((x) => x.slug === b);
+    need(visible(com, me), 404, "Community not found.");
+    const role = roleOf(db, com.id, me);
+    if (!c && method === "GET") {
+      const posts = db.posts.filter((p) => p.communityId === com.id && (p.status === "published" || (p.status === "held" && p.authorId === me))).sort((x, y) => new Date(y.createdAt) - new Date(x.createdAt));
+      const rank = { owner: 0, mod: 1, member: 2 };
+      const members = db.memberships.filter((m) => m.communityId === com.id).map((m) => ({ id: m.userId, name: nameOf(db, m.userId), role: m.role, joinedAt: m.createdAt })).sort((x, y) => rank[x.role] - rank[y.role]);
       return {
-        stats: {
-          communities: db.communities.length,
-          members: db.memberships.length,
-          posts: db.posts.length,
-          users: db.users.length,
-        },
+        community: communityView(db, com, { myRole: role, queueCount: isMod(role) ? queueItems(db, com.id, me, role).length : 0, summary: null }),
+        members,
+        posts: posts.map((p) => postView(db, p, me, role)),
+        events: db.events.filter((e) => e.communityId === com.id && new Date(e.startsAt) > Date.now() - 3 * H).sort((x, y) => new Date(x.startsAt) - new Date(y.startsAt)).map((e) => eventView(e, me)),
       };
     }
-    if (segs[1] === "trending" && method === "GET") {
-      const list = db.communities
-        .map((c) => shapeCommunity(db, c))
-        .sort((a, b) => b.member_count - a.member_count || b.post_count - a.post_count)
-        .slice(0, 5);
-      return { communities: list };
+    if (!c && method === "PATCH") {
+      requireMe(me);
+      need(role === "owner", 403, "Only the owner can edit this community.");
+      for (const k of ["name", "tagline", "description", "category", "tags", "cover", "link"]) if (body[k] !== undefined) com[k] = body[k];
+      return { community: communityView(db, com, { myRole: role }) };
     }
-
-    // slug-scoped routes
-    const slug = segs[1];
-    const community = db.communities.find((c) => c.slug === slug);
-
-    // /communities/:slug
-    if (segs.length === 2) {
-      if (!community) throw new HttpError(404, "Community not found");
-      if (method === "GET") {
-        const viewer = authUser(db, headers);
-        const shaped = shapeCommunity(db, community);
-        return {
-          community: {
-            ...shaped,
-            isMember: viewer ? isMember(db, viewer.id, community.id) : false,
-            isOwner: viewer ? viewer.id === community.owner_id : false,
-          },
-          members: members(db, community.id),
-          posts: db.posts
-            .filter((p) => p.community_id === community.id)
-            .sort((a, b) => b.id - a.id)
-            .map((p) => shapePost(db, p, viewer ? viewer.id : 0)),
-        };
-      }
-      if (method === "PATCH") {
-        const u = requireUser(db, headers);
-        if (community.owner_id !== u.id) throw new HttpError(403, "Only the owner can edit this community");
-        const f = body || {};
-        ["name", "tagline", "description", "category", "cover", "link"].forEach((k) => {
-          if (f[k] != null) community[k] = f[k];
-        });
-        return { community: shapeCommunity(db, community) };
-      }
-      if (method === "DELETE") {
-        const u = requireUser(db, headers);
-        if (community.owner_id !== u.id) throw new HttpError(403, "Only the owner can delete this community");
-        const postIds = db.posts.filter((p) => p.community_id === community.id).map((p) => p.id);
-        db.posts = db.posts.filter((p) => p.community_id !== community.id);
-        db.post_likes = db.post_likes.filter((l) => !postIds.includes(l.post_id));
-        db.comments = db.comments.filter((cm) => !postIds.includes(cm.post_id));
-        db.memberships = db.memberships.filter((m) => m.community_id !== community.id);
-        db.communities = db.communities.filter((c) => c.id !== community.id);
-        return { ok: true };
-      }
+    if (!c && method === "DELETE") {
+      requireMe(me);
+      need(role === "owner", 403, "Only the owner can delete this community.");
+      db.communities = db.communities.filter((x) => x.id !== com.id);
+      db.memberships = db.memberships.filter((m) => m.communityId !== com.id);
+      db.posts = db.posts.filter((p) => p.communityId !== com.id);
+      db.comments = db.comments.filter((x) => x.communityId !== com.id);
+      db.events = db.events.filter((e) => e.communityId !== com.id);
+      return { ok: true };
     }
-
-    // /communities/:slug/join
-    if (segs.length === 3 && segs[2] === "join") {
-      if (!community) throw new HttpError(404, "Community not found");
-      const u = requireUser(db, headers);
+    if (c === "join") {
+      requireMe(me);
       if (method === "POST") {
-        if (!isMember(db, u.id, community.id))
-          db.memberships.push({ user_id: u.id, community_id: community.id, role: "member", created_at: nowIso() });
-        return { community: { ...shapeCommunity(db, community), isMember: true } };
+        if (!role) db.memberships.push({ communityId: com.id, userId: me, role: "member", createdAt: iso(Date.now()) });
+        return { myRole: role || "member" };
       }
-      if (method === "DELETE") {
-        if (community.owner_id === u.id) throw new HttpError(400, "The owner cannot leave their own community");
-        db.memberships = db.memberships.filter(
-          (m) => !(m.user_id === u.id && m.community_id === community.id)
-        );
-        return { community: { ...shapeCommunity(db, community), isMember: false } };
-      }
+      need(role !== "owner", 400, "The owner cannot leave their own community.");
+      db.memberships = db.memberships.filter((m) => !(m.communityId === com.id && m.userId === me));
+      return { myRole: null };
     }
-
-    // /communities/:slug/posts
-    if (segs.length === 3 && segs[2] === "posts" && method === "POST") {
-      if (!community) throw new HttpError(404, "Community not found");
-      const u = requireUser(db, headers);
-      if (!isMember(db, u.id, community.id)) throw new HttpError(403, "Join the community to post");
-      const { title, body: text } = body || {};
-      if (!title?.trim() || !text?.trim()) throw new HttpError(400, "Title and body are required");
-      const post = {
-        id: ++db.seq.posts,
-        community_id: community.id,
-        author_id: u.id,
-        title: title.trim(),
-        body: text.trim(),
-        created_at: nowIso(),
-      };
-      db.posts.push(post);
-      return { post: shapePost(db, post, u.id) };
+    if (c === "members" && d) {
+      requireMe(me);
+      const theirs = roleOf(db, com.id, d);
+      need(theirs, 404, "Member was not found.");
+      if (method === "PATCH") {
+        need(role === "owner", 403, "Only the owner can change roles.");
+        need(theirs !== "owner", 400, "The owner role cannot be changed.");
+        need(["mod", "member"].includes(body.role), 400, "role: Invalid option");
+        db.memberships.find((m) => m.communityId === com.id && m.userId === d).role = body.role;
+        if (theirs !== body.role) notify(db, [d], { type: "role", text: body.role === "mod" ? `You are now a moderator of ${com.name}.` : `You are no longer a moderator of ${com.name}.`, link: `/c/${com.slug}` });
+        return { member: { id: d, role: body.role } };
+      }
+      need(isMod(role), 403, "Only moderators can do that.");
+      need(theirs !== "owner" && !(theirs === "mod" && role !== "owner"), 403, "You cannot remove this member.");
+      db.memberships = db.memberships.filter((m) => !(m.communityId === com.id && m.userId === d));
+      return { ok: true };
     }
+    if (c === "posts" && method === "POST") {
+      requireMe(me);
+      need(role, 403, "Join this community to post.");
+      const title = text(body.title, 3, 140, "Title");
+      const text_ = text(body.body, 1, 5000, "Body");
+      const moderation = ruleScores(`${title}\n\n${text_}`);
+      const held = Math.max(moderation.spam, moderation.toxicity) >= HOLD_AT;
+      const p = { id: nextId(db, "p"), communityId: com.id, authorId: me, title, body: text_, status: held ? "held" : "published", moderation, reports: [], likes: [], createdAt: iso(Date.now()), editedAt: null };
+      db.posts.push(p);
+      if (held) notify(db, modsOf(db, com.id).filter((x) => x !== me), { type: "queue", text: `A post in ${com.name} is waiting for review.`, link: `/c/${com.slug}?tab=queue` });
+      return { post: postView(db, p, me, role), held };
+    }
+    if (c === "queue") {
+      requireMe(me);
+      need(isMod(role), 403, "Only moderators can see the queue.");
+      return { items: queueItems(db, com.id, me, role) };
+    }
+    if (c === "events" && method === "GET") return { events: db.events.filter((e) => e.communityId === com.id).map((e) => eventView(e, me)) };
+    if (c === "events" && method === "POST") {
+      requireMe(me);
+      need(isMod(role), 403, "Only moderators can create events.");
+      const title = text(body.title, 3, 120, "Title");
+      const at = new Date(body.startsAt);
+      need(!Number.isNaN(at.getTime()) && at.getTime() > Date.now() - 60000, 400, "startsAt: Pick a date in the next 12 months.");
+      const e = { id: nextId(db, "e"), communityId: com.id, title, description: body.description || "", startsAt: at.toISOString(), location: body.location || "Online", capacity: Number(body.capacity) || 0, rsvps: [me] };
+      db.events.push(e);
+      notify(db, db.memberships.filter((m) => m.communityId === com.id && m.userId !== me).map((m) => m.userId), { type: "event", text: `New event in ${com.name}: ${title}.`, link: `/c/${com.slug}?tab=events` });
+      return { event: eventView(e, me) };
+    }
+    if (c === "summary") { requireMe(me); throw AI_OFF(); }
+  }
 
-    // /communities/:slug/posts/:postId ...
-    if (segs.length >= 4 && segs[2] === "posts") {
-      if (!community) throw new HttpError(404, "Community not found");
-      const postId = Number(segs[3]);
-      const post = db.posts.find((p) => p.id === postId && p.community_id === community.id);
-
-      // DELETE post
-      if (segs.length === 4 && method === "DELETE") {
-        const u = requireUser(db, headers);
-        if (!post) throw new HttpError(404, "Post not found");
-        if (post.author_id !== u.id && community.owner_id !== u.id)
-          throw new HttpError(403, "Not allowed to delete this post");
-        db.posts = db.posts.filter((p) => p.id !== post.id);
-        db.post_likes = db.post_likes.filter((l) => l.post_id !== post.id);
-        db.comments = db.comments.filter((cm) => cm.post_id !== post.id);
-        return { ok: true };
-      }
-
-      // toggle like
-      if (segs.length === 5 && segs[4] === "like" && method === "POST") {
-        const u = requireUser(db, headers);
-        if (!post) throw new HttpError(404, "Post not found");
-        const liked = db.post_likes.some((l) => l.post_id === post.id && l.user_id === u.id);
-        if (liked) db.post_likes = db.post_likes.filter((l) => !(l.post_id === post.id && l.user_id === u.id));
-        else db.post_likes.push({ post_id: post.id, user_id: u.id });
-        return { post: shapePost(db, post, u.id) };
-      }
-
-      // comments collection
-      if (segs.length === 5 && segs[4] === "comments") {
-        if (method === "GET") {
-          if (!post) throw new HttpError(404, "Post not found");
-          return {
-            comments: db.comments
-              .filter((cm) => cm.post_id === post.id)
-              .sort((a, b) => a.id - b.id)
-              .map((cm) => shapeComment(db, cm)),
-          };
-        }
-        if (method === "POST") {
-          const u = requireUser(db, headers);
-          if (!isMember(db, u.id, community.id)) throw new HttpError(403, "Join the community to comment");
-          if (!post) throw new HttpError(404, "Post not found");
-          const text = body?.body;
-          if (!text?.trim()) throw new HttpError(400, "Comment cannot be empty");
-          const comment = {
-            id: ++db.seq.comments,
-            post_id: post.id,
-            author_id: u.id,
-            body: text.trim(),
-            created_at: nowIso(),
-          };
-          db.comments.push(comment);
-          return { comment: shapeComment(db, comment) };
-        }
-      }
-
-      // delete a comment
-      if (segs.length === 6 && segs[4] === "comments" && method === "DELETE") {
-        const u = requireUser(db, headers);
-        const commentId = Number(segs[5]);
-        const comment = db.comments.find((cm) => cm.id === commentId && cm.post_id === postId);
-        if (!comment) throw new HttpError(404, "Comment not found");
-        if (comment.author_id !== u.id && community.owner_id !== u.id)
-          throw new HttpError(403, "Not allowed to delete this comment");
-        db.comments = db.comments.filter((cm) => cm.id !== comment.id);
-        return { ok: true };
-      }
+  /* posts */
+  if (a === "posts" && b) {
+    const p = db.posts.find((x) => x.id === b);
+    const com = p && db.communities.find((x) => x.id === p.communityId);
+    const role = p ? roleOf(db, p.communityId, me) : null;
+    need(p && visible(com, me) && (p.status === "published" || p.authorId === me || (isMod(role) && p.status === "held")), 404, "Post was not found.");
+    if (!c && method === "PATCH") {
+      requireMe(me);
+      need(p.authorId === me, 403, "Only the author can edit this post.");
+      p.title = text(body.title, 3, 140, "Title");
+      p.body = text(body.body, 1, 5000, "Body");
+      p.moderation = ruleScores(`${p.title}\n\n${p.body}`);
+      const held = Math.max(p.moderation.spam, p.moderation.toxicity) >= HOLD_AT;
+      if (held) p.status = "held";
+      p.editedAt = iso(Date.now());
+      return { post: postView(db, p, me, role), held: p.status === "held" };
+    }
+    if (!c && method === "DELETE") {
+      requireMe(me);
+      need(p.authorId === me || isMod(role), 403, "You cannot delete this post.");
+      db.posts = db.posts.filter((x) => x.id !== p.id);
+      db.comments = db.comments.filter((x) => x.postId !== p.id);
+      return { ok: true };
+    }
+    if (c === "like") {
+      requireMe(me);
+      need(p.status === "published", 400, "This post is not published yet.");
+      p.likes = p.likes.includes(me) ? p.likes.filter((x) => x !== me) : [...p.likes, me];
+      return { liked: p.likes.includes(me), likeCount: p.likes.length };
+    }
+    if (c === "report") {
+      requireMe(me);
+      if (!p.reports.some((r) => r.userId === me)) p.reports.push({ userId: me, reason: String(body.reason || "").slice(0, 200) });
+      return { ok: true };
+    }
+    if (c === "summary") { requireMe(me); throw AI_OFF(); }
+    if (c === "comments" && method === "GET") {
+      const list = db.comments.filter((x) => x.postId === p.id && (x.status === "published" || (x.status === "held" && x.authorId === me))).sort((x, y) => new Date(x.createdAt) - new Date(y.createdAt));
+      return { comments: list.map((x) => commentView(db, x, me, role)) };
+    }
+    if (c === "comments" && method === "POST") {
+      requireMe(me);
+      need(role, 403, "Join this community to comment.");
+      const t = text(body.body, 1, 2000, "Comment");
+      const moderation = ruleScores(t);
+      const held = Math.max(moderation.spam, moderation.toxicity) >= HOLD_AT;
+      const x = { id: nextId(db, "m"), postId: p.id, communityId: p.communityId, authorId: me, body: t, status: held ? "held" : "published", moderation, reports: [], createdAt: iso(Date.now()) };
+      db.comments.push(x);
+      if (held) notify(db, modsOf(db, p.communityId).filter((y) => y !== me), { type: "queue", text: `A comment in ${com.name} is waiting for review.`, link: `/c/${com.slug}?tab=queue` });
+      else if (p.authorId !== me) notify(db, [p.authorId], { type: "comment", text: `${user.name} replied to "${p.title}".`, link: `/c/${com.slug}` });
+      return { comment: commentView(db, x, me, role), held };
     }
   }
 
-  throw new HttpError(404, "Not found");
+  /* comments */
+  if (a === "comments" && b) {
+    requireMe(me);
+    const x = db.comments.find((y) => y.id === b);
+    need(x && x.status !== "removed", 404, "Comment was not found.");
+    const role = roleOf(db, x.communityId, me);
+    if (c === "report") {
+      if (!x.reports.some((r) => r.userId === me)) x.reports.push({ userId: me, reason: String(body.reason || "").slice(0, 200) });
+      return { ok: true };
+    }
+    need(x.authorId === me || isMod(role), 403, "You cannot delete this comment.");
+    db.comments = db.comments.filter((y) => y.id !== x.id);
+    return { ok: true };
+  }
+
+  /* moderation queue */
+  if (a === "queue" && b && c) {
+    requireMe(me);
+    const list = b === "post" ? db.posts : db.comments;
+    const item = list.find((x) => x.id === c);
+    need(item && item.status !== "removed", 404, "That item was not found.");
+    need(isMod(roleOf(db, item.communityId, me)), 403, "Only moderators can review the queue.");
+    need(["approve", "remove"].includes(body.action), 400, "action: Invalid option");
+    item.status = body.action === "approve" ? "published" : "removed";
+    item.reports = [];
+    const com = db.communities.find((x) => x.id === item.communityId);
+    notify(db, [item.authorId], { type: "moderation", text: `${b === "post" ? `Your post "${item.title}"` : "Your comment"} in ${com?.name} was ${body.action === "approve" ? "approved" : "removed"} by a moderator.`, link: `/c/${com?.slug}` });
+    return { ok: true, status: item.status };
+  }
+
+  /* events */
+  if (a === "events" && b) {
+    requireMe(me);
+    const e = db.events.find((x) => x.id === b);
+    need(e, 404, "Event was not found.");
+    const role = roleOf(db, e.communityId, me);
+    if (c === "rsvp") {
+      need(role, 403, "Join this community to RSVP.");
+      if (e.rsvps.includes(me)) e.rsvps = e.rsvps.filter((x) => x !== me);
+      else {
+        need(!e.capacity || e.rsvps.length < e.capacity, 409, "This event is full.");
+        e.rsvps.push(me);
+      }
+      return { event: eventView(e, me) };
+    }
+    need(isMod(role), 403, "Only moderators can cancel events.");
+    db.events = db.events.filter((x) => x.id !== e.id);
+    return { ok: true };
+  }
+
+  /* search */
+  if (a === "search") {
+    const term = String(q.q || "").trim();
+    need(term.length >= 2, 400, "q: Type at least 2 characters.");
+    const communities = db.communities.filter((x) => visible(x, me) && matches(term, x.name, x.tagline, x.description, x.tags.join(" "))).slice(0, 8).map((x) => communityView(db, x));
+    const posts = db.posts.filter((p) => p.status === "published" && visible(db.communities.find((x) => x.id === p.communityId), me) && matches(term, p.title, p.body)).slice(0, 10).map((p) => {
+      const home = db.communities.find((x) => x.id === p.communityId);
+      const v = postView(db, p, me, null);
+      return { id: p.id, title: p.title, snippet: p.body.slice(0, 160), authorName: v.authorName, community: { slug: home.slug, name: home.name }, likeCount: v.likeCount, commentCount: v.commentCount, createdAt: p.createdAt };
+    });
+    return { communities, posts };
+  }
+
+  /* me */
+  if (a === "me") {
+    requireMe(me);
+    const profile = db.profiles[me] || (db.profiles[me] = { bio: "", interests: [] });
+    if (b === "profile" && method === "GET") return { profile: { name: user.name, ...profile } };
+    if (b === "profile" && method === "PATCH") {
+      if (body.name) user.name = String(body.name).trim().slice(0, 80);
+      if (body.bio !== undefined) profile.bio = String(body.bio).slice(0, 280);
+      if (body.interests) {
+        need(body.interests.every((t) => /^[a-z0-9][a-z0-9-]{0,23}$/.test(t)), 400, "interests: Tags use letters, numbers and dashes.");
+        profile.interests = [...new Set(body.interests)].slice(0, 10);
+      }
+      return { profile: { name: user.name, ...profile } };
+    }
+    if (b === "communities") {
+      const mine = db.memberships.filter((m) => m.userId === me);
+      const views = mine.map((m) => db.communities.find((x) => x.id === m.communityId)).filter(Boolean).map((x) => communityView(db, x, { myRole: roleOf(db, x.id, me) }));
+      return { owned: views.filter((x) => x.myRole === "owner"), joined: views.filter((x) => x.myRole !== "owner") };
+    }
+    if (b === "events") {
+      const ids = new Set(db.memberships.filter((m) => m.userId === me).map((m) => m.communityId));
+      const list = db.events.filter((e) => ids.has(e.communityId) && new Date(e.startsAt) > new Date()).sort((x, y) => new Date(x.startsAt) - new Date(y.startsAt)).slice(0, 10);
+      return { events: list.map((e) => { const home = db.communities.find((x) => x.id === e.communityId); return { ...eventView(e, me), community: { slug: home?.slug, name: home?.name } }; }) };
+    }
+  }
+
+  /* notifications */
+  if (a === "notifications") {
+    requireMe(me);
+    const mine = db.notifications.filter((x) => x.userId === me);
+    if (b === "read") { mine.forEach((x) => { x.read = true; }); return { ok: true }; }
+    return { items: [...mine].sort((x, y) => new Date(y.createdAt) - new Date(x.createdAt)).slice(0, 30), unread: mine.filter((x) => !x.read).length };
+  }
+
+  /* AI (needs the real API) */
+  if (a === "ai") { requireMe(me); throw AI_OFF(); }
+  if (a === "recommendations") {
+    requireMe(me);
+    const joined = new Set(db.memberships.filter((m) => m.userId === me).map((m) => m.communityId));
+    const mineTags = new Set([...(db.profiles[me]?.interests || []), ...db.communities.filter((x) => joined.has(x.id)).flatMap((x) => x.tags)]);
+    const items = db.communities.filter((x) => !x.sandboxOf && !joined.has(x.id)).map((x) => {
+      const shared = x.tags.filter((t) => mineTags.has(t));
+      const union = new Set([...mineTags, ...x.tags]).size || 1;
+      return { community: communityView(db, x), score: +(shared.length / union).toFixed(3), reason: shared.length ? `You follow ${shared.slice(0, 3).join(", ")}` : "Popular right now" };
+    }).sort((x, y) => y.score - x.score || y.community.memberCount - x.community.memberCount).slice(0, 4);
+    return { method: "tags", items };
+  }
+
+  throw new ApiError(404, "Not found.");
 }
 
-export { HttpError };
-
-export default { loadDb, saveDb, resetMockDb, slugify, mockRequest };
+function queueItems(db, communityId, me, role) {
+  const flagged = (x) => x.communityId === communityId && (x.status === "held" || (x.status === "published" && x.reports.length));
+  const reasons = (x) => x.reports.map((r) => r.reason).filter(Boolean).slice(0, 3);
+  return [
+    ...db.posts.filter(flagged).map((p) => ({ kind: "post", ...postView(db, p, me, role), reportReasons: reasons(p) })),
+    ...db.comments.filter(flagged).map((x) => ({ kind: "comment", ...commentView(db, x, me, role), reportReasons: reasons(x) })),
+  ].sort((x, y) => new Date(y.createdAt) - new Date(x.createdAt));
+}

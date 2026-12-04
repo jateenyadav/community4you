@@ -1,45 +1,32 @@
-import { createContext, useContext, useEffect, useState, useCallback } from "react";
-import { api, getToken, setToken } from "../lib/api.js";
+import { createContext, useCallback, useContext, useEffect, useState } from "react";
+import { api } from "../lib/api.js";
 
 const AuthContext = createContext(null);
 
+/** The session lives in an httpOnly cookie set by the API; the app only keeps the public user. */
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    const token = getToken();
-    if (!token) {
-      setLoading(false);
-      return;
-    }
-    api
-      .me()
-      .then(({ user }) => setUser(user))
-      .catch(() => setToken(null))
-      .finally(() => setLoading(false));
+    api.me().then(({ user }) => setUser(user)).catch(() => setUser(null)).finally(() => setLoading(false));
   }, []);
 
-  const login = useCallback(async (credentials) => {
-    const { user, token } = await api.login(credentials);
-    setToken(token);
+  const signIn = useCallback(async (call) => {
+    const { user } = await call();
     setUser(user);
     return user;
   }, []);
 
-  const register = useCallback(async (payload) => {
-    const { user, token } = await api.register(payload);
-    setToken(token);
-    setUser(user);
-    return user;
-  }, []);
-
-  const logout = useCallback(() => {
-    setToken(null);
-    setUser(null);
-  }, []);
-
-  const value = { user, loading, login, register, logout, setUser };
+  const value = {
+    user,
+    loading,
+    setUser,
+    login: (credentials) => signIn(() => api.login(credentials)),
+    register: (payload) => signIn(() => api.register(payload)),
+    demo: () => signIn(() => api.demo()),
+    logout: async () => { await api.logout().catch(() => {}); setUser(null); },
+  };
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
 
